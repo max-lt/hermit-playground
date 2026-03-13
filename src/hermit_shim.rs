@@ -93,9 +93,11 @@ struct Timespec {
 struct AllocHeader {
     size: usize,
     ptr: *mut u8, // original pointer from hermit_malloc
+    align: usize,
+    _pad: usize,
 }
 
-const HEADER_SIZE: usize = 16; // sizeof(AllocHeader), aligned to 16
+const HEADER_SIZE: usize = 32; // sizeof(AllocHeader), 32-byte aligned
 const DEFAULT_ALIGN: usize = 16;
 
 #[unsafe(no_mangle)]
@@ -111,6 +113,8 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     let header = ptr as *mut AllocHeader;
     (*header).size = total;
     (*header).ptr = ptr;
+    (*header).align = DEFAULT_ALIGN;
+    (*header)._pad = 0;
     ptr.add(HEADER_SIZE) as *mut c_void
 }
 
@@ -121,7 +125,7 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
     }
     let user_ptr = ptr as *mut u8;
     let header = user_ptr.sub(HEADER_SIZE) as *const AllocHeader;
-    hermit_free((*header).ptr, (*header).size, DEFAULT_ALIGN);
+    hermit_free((*header).ptr, (*header).size, (*header).align);
 }
 
 #[unsafe(no_mangle)]
@@ -138,6 +142,8 @@ pub unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
     let header = ptr as *mut AllocHeader;
     (*header).size = alloc_total;
     (*header).ptr = ptr;
+    (*header).align = DEFAULT_ALIGN;
+    (*header)._pad = 0;
     ptr.add(HEADER_SIZE) as *mut c_void
 }
 
@@ -154,36 +160,39 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_vo
     let header = user_ptr.sub(HEADER_SIZE) as *const AllocHeader;
     let old_total = (*header).size;
     let old_ptr = (*header).ptr;
+    let old_align = (*header).align;
     let new_total = new_size + HEADER_SIZE;
-    let new_ptr = hermit_realloc(old_ptr, old_total, DEFAULT_ALIGN, new_total);
+    let new_ptr = hermit_realloc(old_ptr, old_total, old_align, new_total);
     if new_ptr.is_null() {
         return core::ptr::null_mut();
     }
     let new_header = new_ptr as *mut AllocHeader;
     (*new_header).size = new_total;
     (*new_header).ptr = new_ptr;
+    (*new_header).align = old_align;
+    (*new_header)._pad = 0;
     new_ptr.add(HEADER_SIZE) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn posix_memalign(memptr: *mut *mut c_void, align: usize, size: usize) -> c_int {
-    let total = size + HEADER_SIZE.max(align);
-    let ptr = hermit_malloc(total, align.max(DEFAULT_ALIGN));
+    // Ensure align >= HEADER_SIZE so there's always room for the header before the aligned user pointer
+    let effective_align = align.max(HEADER_SIZE);
+    let total = size + effective_align; // header fits in the alignment padding
+    let alloc_align = effective_align.max(DEFAULT_ALIGN);
+    let ptr = hermit_malloc(total, alloc_align);
     if ptr.is_null() {
         return 12; // ENOMEM
     }
-    // Align the user pointer
-    let user_start = ptr.add(HEADER_SIZE);
-    let aligned = ((user_start as usize + align - 1) & !(align - 1)) as *mut u8;
-    let header = aligned.sub(HEADER_SIZE) as *mut AllocHeader;
-    // If header would overlap with ptr, shift forward
-    let header_ptr = if (header as *mut u8) < ptr { aligned } else { header as *mut u8 };
-    let h = header_ptr as *mut AllocHeader;
-    // Actually just use the simple approach: waste a bit of space
-    let h = aligned.sub(core::mem::size_of::<AllocHeader>()) as *mut AllocHeader;
+    // ptr is aligned to alloc_align. User pointer goes at ptr + effective_align.
+    let user_ptr = ptr.add(effective_align);
+    // Header sits right before user_ptr
+    let h = user_ptr.sub(HEADER_SIZE) as *mut AllocHeader;
     (*h).size = total;
     (*h).ptr = ptr;
-    *memptr = aligned as *mut c_void;
+    (*h).align = alloc_align;
+    (*h)._pad = 0;
+    *memptr = user_ptr as *mut c_void;
     0
 }
 
@@ -266,21 +275,116 @@ pub unsafe extern "C" fn mmap64(
 
 // Hermit doesn't have sys_mmap/sys_munmap/sys_mprotect.
 // V8 uses mmap primarily for large memory allocations and code pages.
-// We implement mmap via malloc (aligned to page boundaries).
+// We implement mmap via hermit_malloc (aligned to page boundaries).
+//
+// V8 may call munmap on sub-regions or with different sizes than the original
+// mmap. We track allocations to ensure hermit_free receives exact parameters.
+
+struct MmapEntry {
+    base: *mut u8,
+    len: usize,
+}
+
+const MAX_MMAP_ENTRIES: usize = 4096;
+static mut MMAP_ENTRIES: [MmapEntry; MAX_MMAP_ENTRIES] = {
+    const EMPTY: MmapEntry = MmapEntry { base: core::ptr::null_mut(), len: 0 };
+    [EMPTY; MAX_MMAP_ENTRIES]
+};
+static mut MMAP_COUNT: usize = 0;
+
+unsafe fn mmap_register(ptr: *mut u8, len: usize) {
+    if MMAP_COUNT < MAX_MMAP_ENTRIES {
+        MMAP_ENTRIES[MMAP_COUNT] = MmapEntry { base: ptr, len };
+        MMAP_COUNT += 1;
+    }
+}
+
+/// Find a tracked allocation that fully contains [addr, addr+len).
+/// If the requested unmap covers the entire allocation, remove it and return
+/// it for freeing.  If it is a sub-region (V8 prefix/suffix trim), shrink the
+/// tracking entry and return None so we don't call hermit_free.
+unsafe fn mmap_find_and_remove(addr: *mut u8, len: usize) -> Option<MmapEntry> {
+    for i in 0..MMAP_COUNT {
+        let base = MMAP_ENTRIES[i].base;
+        let alloc_len = MMAP_ENTRIES[i].len;
+        let end = base.add(alloc_len);
+
+        if addr >= base && (addr as usize + len) <= end as usize {
+            if addr == base && len == alloc_len {
+                // Exact match — remove entry and free
+                MMAP_COUNT -= 1;
+                MMAP_ENTRIES[i] = MmapEntry {
+                    base: MMAP_ENTRIES[MMAP_COUNT].base,
+                    len: MMAP_ENTRIES[MMAP_COUNT].len,
+                };
+                MMAP_ENTRIES[MMAP_COUNT] = MmapEntry { base: core::ptr::null_mut(), len: 0 };
+                return Some(MmapEntry { base, len: alloc_len });
+            }
+
+            // Sub-region unmap (prefix or suffix trim).
+            // We can't partially free with hermit_free, so just shrink tracking.
+            if addr == base {
+                // Prefix trim: advance base, shrink len
+                MMAP_ENTRIES[i].base = base.add(len);
+                MMAP_ENTRIES[i].len = alloc_len - len;
+            } else if addr as usize + len == end as usize {
+                // Suffix trim: shrink len
+                MMAP_ENTRIES[i].len = addr as usize - base as usize;
+            }
+            // Interior unmap or partial — just ignore (memory remains allocated)
+            return None;
+        }
+    }
+    None
+}
+
+/// Get the return address of the caller (for diagnostics).
+#[inline(always)]
+unsafe fn caller_return_address() -> usize {
+    let ra: usize;
+    core::arch::asm!("mov {}, [rbp+8]", out(reg) ra);
+    ra
+}
+
+/// Write a usize as hex to stderr for diagnostics.
+unsafe fn debug_hex(label: &[u8], val: usize) {
+    hermit_write(2, label.as_ptr(), label.len());
+    let mut buf = [b'0'; 18]; // "0x" + 16 hex digits
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut v = val;
+    for i in (2..18).rev() {
+        let d = (v & 0xf) as u8;
+        buf[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        v >>= 4;
+    }
+    hermit_write(2, buf.as_ptr(), 18);
+    hermit_write(2, b"\n".as_ptr(), 1);
+}
+
+// Maximum physical allocation for a single mmap.  Requests larger than this
+// (e.g. huge PROT_NONE reservations) are rejected with MAP_FAILED so that V8
+// falls back to a smaller allocation.  Set generously for a 3 GiB guest.
+const MMAP_MAX_PHYSICAL: usize = 1024 * 1024 * 1024; // 1 GiB
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mmap(
-    _addr: *mut c_void, len: usize, _prot: c_int, _flags: c_int, _fd: c_int, _offset: i64,
+    _addr: *mut c_void, len: usize, prot: c_int, _flags: c_int, _fd: c_int, _offset: i64,
 ) -> *mut c_void {
-    // Allocate page-aligned memory
     let page_size = 4096usize;
     let aligned_len = (len + page_size - 1) & !(page_size - 1);
+
+    // Reject allocations that exceed our physical memory budget.
+    if aligned_len > MMAP_MAX_PHYSICAL {
+        return usize::MAX as *mut c_void; // MAP_FAILED
+    }
+
     let ptr = hermit_malloc(aligned_len, page_size);
     if ptr.is_null() {
         return usize::MAX as *mut c_void; // MAP_FAILED
     }
-    // Zero the memory (MAP_ANONYMOUS behavior)
     core::ptr::write_bytes(ptr, 0, aligned_len);
+    mmap_register(ptr, aligned_len);
     ptr as *mut c_void
 }
 
@@ -289,7 +393,9 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
     if addr.is_null() { return -1; }
     let page_size = 4096usize;
     let aligned_len = (len + page_size - 1) & !(page_size - 1);
-    hermit_free(addr as *mut u8, aligned_len, page_size);
+    if let Some(entry) = mmap_find_and_remove(addr as *mut u8, aligned_len) {
+        hermit_free(entry.base, entry.len, page_size);
+    }
     0
 }
 
@@ -328,6 +434,11 @@ pub unsafe extern "C" fn _exit(status: c_int) -> ! {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn exit(status: c_int) -> ! {
+    hermit_exit(status)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn abort() -> ! {
     let msg = b"abort() called\n";
     hermit_write(2, msg.as_ptr(), msg.len());
@@ -344,9 +455,22 @@ pub unsafe extern "C" fn getenv(_name: *const c_char) -> *mut c_char {
     core::ptr::null_mut()
 }
 
+// sysconf constants (glibc x86_64 values)
+const _SC_PAGESIZE: c_int = 30;
+const _SC_NPROCESSORS_ONLN: c_int = 84;
+const _SC_NPROCESSORS_CONF: c_int = 83;
+const _SC_CLK_TCK: c_int = 2;
+const _SC_PHYS_PAGES: c_int = 85;
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sysconf(_name: c_int) -> isize {
-    -1
+pub unsafe extern "C" fn sysconf(name: c_int) -> isize {
+    match name {
+        _SC_PAGESIZE => 4096,
+        _SC_NPROCESSORS_ONLN | _SC_NPROCESSORS_CONF => 1,
+        _SC_CLK_TCK => 100,
+        _SC_PHYS_PAGES => (256 * 1024 * 1024 / 4096) as isize, // ~256 MiB
+        _ => -1,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -662,6 +786,16 @@ pub unsafe extern "C" fn __isoc23_strtoul(nptr: *const c_char, endptr: *mut *mut
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn strtoll(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> i64 {
+    strtol(nptr, endptr, base) as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __isoc23_strtoll(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> i64 {
+    strtol(nptr, endptr, base) as i64
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __isoc23_strtoull(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> u64 {
     strtoull(nptr, endptr, base)
 }
@@ -762,15 +896,14 @@ pub unsafe extern "C" fn __memcpy_chk(dest: *mut c_void, src: *const c_void, len
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vsnprintf_chk(
-    str: *mut c_char, maxlen: usize, _flag: c_int, _slen: usize, _fmt: *const c_char, _ap: *mut c_void,
+    str: *mut c_char, maxlen: usize, _flag: c_int, _slen: usize, fmt: *const c_char, ap: *mut c_void,
 ) -> c_int {
-    if maxlen > 0 { *str = 0; }
-    0
+    vsnprintf(str, maxlen, fmt, ap)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __vfprintf_chk(_stream: *mut c_void, _flag: c_int, _fmt: *const c_char, _ap: *mut c_void) -> c_int {
-    0
+pub unsafe extern "C" fn __vfprintf_chk(stream: *mut c_void, _flag: c_int, fmt: *const c_char, ap: *mut c_void) -> c_int {
+    vfprintf(stream as *mut FILE, fmt, ap)
 }
 
 #[unsafe(no_mangle)]
@@ -944,46 +1077,357 @@ pub unsafe extern "C" fn setvbuf(_f: *mut FILE, _buf: *mut c_char, _mode: c_int,
 // printf family — implemented via global_asm to avoid unstable C-variadic in Rust
 
 // We define the printf stubs in assembly: they just return 0 (or write the format string).
-// For a V8 hello world, these code paths are not hit at runtime.
-// printf family stubs — V8 only uses these for debug/error output
+// printf family — output raw format string (no format substitution) for diagnostics.
+// C variadic functions can't be defined in Rust stable, so printf/fprintf/snprintf
+// use assembly trampolines that forward to Rust helpers.
+
+/// Helper: write a C string's raw bytes to stderr for diagnostic visibility.
+unsafe fn write_cstr_to_stderr(s: *const c_char) {
+    if s.is_null() { return; }
+    let mut len = 0usize;
+    while *s.add(len) != 0 { len += 1; }
+    if len > 0 {
+        hermit_write(2, s as *const u8, len);
+    }
+}
+
+// printf(fmt, ...) → write fmt to stderr
+// fprintf(stream, fmt, ...) → write fmt to stderr (stream in %rdi, fmt in %rsi)
+// snprintf(buf, size, fmt, ...) → stub returning 0
 core::arch::global_asm!(
+    // printf: fmt is in %rdi
     ".global printf",
-    ".global fprintf",
-    ".global snprintf",
     "printf:",
-    "fprintf:",
-    "snprintf:",
+    "pushq %rbp",
+    "movq %rsp, %rbp",
+    "callq printf_helper",
     "xorl %eax, %eax",
+    "popq %rbp",
+    "retq",
+    // fprintf: stream in %rdi, fmt in %rsi → move fmt to %rdi
+    ".global fprintf",
+    "fprintf:",
+    "pushq %rbp",
+    "movq %rsp, %rbp",
+    "movq %rsi, %rdi",
+    "callq printf_helper",
+    "xorl %eax, %eax",
+    "popq %rbp",
+    "retq",
+    // snprintf(buf, size, fmt, ...) → build va_list, call vsnprintf
+    // Fixed args: rdi=buf, rsi=size, rdx=fmt
+    // Variadic args start from rcx, r8, r9, then stack
+    // va_list = { gp_offset=24(3 fixed args*8), fp_offset=48+0, overflow_arg_area, reg_save_area }
+    ".global snprintf",
+    "snprintf:",
+    "pushq %rbp",
+    "movq %rsp, %rbp",
+    // Save all GP regs to register save area (6 regs, 8 bytes each = 48 bytes)
+    "subq $176, %rsp",    // 48 (reg save) + 128 (va_list + align)
+    "movq %rdi, -176(%rbp)",  // reg_save_area[0] = rdi
+    "movq %rsi, -168(%rbp)",  // reg_save_area[1] = rsi
+    "movq %rdx, -160(%rbp)",  // reg_save_area[2] = rdx
+    "movq %rcx, -152(%rbp)",  // reg_save_area[3] = rcx
+    "movq %r8,  -144(%rbp)",  // reg_save_area[4] = r8
+    "movq %r9,  -136(%rbp)",  // reg_save_area[5] = r9
+    // Build va_list struct at -128(%rbp): { u32 gp_offset, u32 fp_offset, *overflow, *reg_save }
+    "movl $24, -128(%rbp)",   // gp_offset = 24 (skip 3 fixed args: rdi, rsi, rdx)
+    "movl $48, -124(%rbp)",   // fp_offset = 48 (no FP args)
+    "leaq 16(%rbp), %rax",    // overflow_arg_area = rbp+16 (stack args after return addr)
+    "movq %rax, -120(%rbp)",
+    "leaq -176(%rbp), %rax",  // reg_save_area
+    "movq %rax, -112(%rbp)",
+    // Call vsnprintf(buf=rdi, size=rsi, fmt=rdx, ap=&va_list)
+    // rdi and rsi already set, move rdx to rdx, set rcx to va_list ptr
+    "movq %rdx, %rdx",       // fmt stays in rdx (but we need rdi=buf, rsi=size, rdx=fmt, rcx=ap)
+    "leaq -128(%rbp), %rcx", // ap = &va_list
+    "callq vsnprintf",
+    "movq %rbp, %rsp",
+    "popq %rbp",
     "retq",
     options(att_syntax),
 );
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vsnprintf(str: *mut c_char, size: usize, _fmt: *const c_char, _ap: *mut c_void) -> c_int {
-    if size > 0 { *str = 0; }
-    0
+pub unsafe extern "C" fn printf_helper(fmt: *const c_char) {
+    write_cstr_to_stderr(fmt);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vfprintf(_f: *mut FILE, _fmt: *const c_char, _ap: *mut c_void) -> c_int { 0 }
+/// Minimal vsnprintf: handles %d, %i, %u, %x, %X, %p, %s, %c, %%, %ld, %lu, %lx, %lld, %llu, %zu, %zd
+/// Also handles width, precision (%.Ns, %.*s), zero-padding (%0Nd), and left-pad.
+/// Uses va_list as a raw pointer to the stack-passed args (System V AMD64 ABI:
+/// after 6 int args in registers, remaining args are on the stack; however, variadic
+/// args after the fixed params are passed via the register save area + overflow area
+/// pointed to by va_list). We receive the va_list pointer from the C caller.
+///
+/// IMPORTANT: This is a simplified implementation. The va_list on x86_64 is a complex
+/// struct. We use a direct approach: the assembly `snprintf` trampoline packs the
+/// variadic args into a simple array on the stack and passes a pointer to it.
+///
+/// For vsnprintf called from C++ code (V8), the va_list is the real x86_64 va_list.
+/// We'll use a helper that walks the real va_list structure.
+pub unsafe extern "C" fn vsnprintf(buf: *mut c_char, size: usize, fmt: *const c_char, ap: *mut c_void) -> c_int {
+    if buf.is_null() || size == 0 { return 0; }
+
+    // x86_64 va_list is: { u32 gp_offset, u32 fp_offset, *void overflow_arg_area, *void reg_save_area }
+    #[repr(C)]
+    struct VaList {
+        gp_offset: u32,
+        fp_offset: u32,
+        overflow_arg_area: *mut u8,
+        reg_save_area: *mut u8,
+    }
+
+    let va = ap as *mut VaList;
+
+    // Helper: get next integer-sized arg from va_list
+    unsafe fn va_arg_int(va: *mut VaList) -> usize {
+        let v = &mut *va;
+        if v.gp_offset < 48 {
+            // Still in register save area (6 regs * 8 bytes = 48)
+            let val = *(v.reg_save_area.add(v.gp_offset as usize) as *const usize);
+            v.gp_offset += 8;
+            val
+        } else {
+            // Overflow area
+            let val = *(v.overflow_arg_area as *const usize);
+            v.overflow_arg_area = v.overflow_arg_area.add(8);
+            val
+        }
+    }
+
+    let mut out = buf as *mut u8;
+    let end = buf.add(size - 1) as *mut u8; // leave room for NUL
+    let mut f = fmt as *const u8;
+
+    macro_rules! put {
+        ($b:expr) => {
+            if out < end { *out = $b; out = out.add(1); }
+        }
+    }
+
+    while *f != 0 {
+        if *f != b'%' {
+            put!(*f);
+            f = f.add(1);
+            continue;
+        }
+        f = f.add(1); // skip '%'
+
+        // Parse flags
+        let mut zero_pad = false;
+        let mut left_align = false;
+        loop {
+            match *f {
+                b'0' => zero_pad = true,
+                b'-' => left_align = true,
+                b'+' | b' ' | b'#' => {},
+                _ => break,
+            }
+            f = f.add(1);
+        }
+
+        // Parse width
+        let mut width: usize = 0;
+        if *f == b'*' {
+            width = va_arg_int(va);
+            f = f.add(1);
+        } else {
+            while *f >= b'0' && *f <= b'9' {
+                width = width * 10 + (*f - b'0') as usize;
+                f = f.add(1);
+            }
+        }
+
+        // Parse precision
+        let mut has_prec = false;
+        let mut prec: usize = 0;
+        if *f == b'.' {
+            has_prec = true;
+            f = f.add(1);
+            if *f == b'*' {
+                prec = va_arg_int(va);
+                f = f.add(1);
+            } else {
+                while *f >= b'0' && *f <= b'9' {
+                    prec = prec * 10 + (*f - b'0') as usize;
+                    f = f.add(1);
+                }
+            }
+        }
+
+        // Parse length modifier
+        let mut long_count = 0u8; // 0=none, 1=l, 2=ll
+        let mut is_size = false;
+        if *f == b'l' { long_count = 1; f = f.add(1); if *f == b'l' { long_count = 2; f = f.add(1); } }
+        else if *f == b'z' { is_size = true; f = f.add(1); }
+        else if *f == b'h' { f = f.add(1); if *f == b'h' { f = f.add(1); } }
+
+        // Conversion
+        match *f {
+            0 => break,
+            b'%' => { put!(b'%'); }
+            b'c' => {
+                let c = va_arg_int(va) as u8;
+                put!(c);
+            }
+            b's' => {
+                let s = va_arg_int(va) as *const u8;
+                if s.is_null() {
+                    for &b in b"(null)" { put!(b); }
+                } else {
+                    let mut i = 0;
+                    while *s.add(i) != 0 && (!has_prec || i < prec) {
+                        put!(*s.add(i));
+                        i += 1;
+                    }
+                }
+            }
+            b'd' | b'i' => {
+                let val = va_arg_int(va) as i64;
+                let mut numbuf = [0u8; 21];
+                let mut n = if val < 0 { -(val as i128) as u64 } else { val as u64 };
+                let mut pos = 20;
+                if n == 0 { numbuf[pos] = b'0'; pos -= 1; }
+                while n > 0 { numbuf[pos] = b'0' + (n % 10) as u8; n /= 10; pos -= 1; }
+                if val < 0 { numbuf[pos] = b'-'; pos -= 1; }
+                let start = pos + 1;
+                let len = 21 - start;
+                let pad_char = if zero_pad && !left_align { b'0' } else { b' ' };
+                if !left_align { for _ in len..width { put!(pad_char); } }
+                for j in start..21 { put!(numbuf[j]); }
+                if left_align { for _ in len..width { put!(b' '); } }
+            }
+            b'u' => {
+                let val = va_arg_int(va) as u64;
+                let mut numbuf = [0u8; 21];
+                let mut n = val;
+                let mut pos = 20;
+                if n == 0 { numbuf[pos] = b'0'; pos -= 1; }
+                while n > 0 { numbuf[pos] = b'0' + (n % 10) as u8; n /= 10; pos -= 1; }
+                let start = pos + 1;
+                let len = 21 - start;
+                let pad_char = if zero_pad { b'0' } else { b' ' };
+                if !left_align { for _ in len..width { put!(pad_char); } }
+                for j in start..21 { put!(numbuf[j]); }
+                if left_align { for _ in len..width { put!(b' '); } }
+            }
+            b'x' | b'X' => {
+                let val = va_arg_int(va) as u64;
+                let upper = *f == b'X';
+                let mut hexbuf = [0u8; 17];
+                let mut n = val;
+                let mut pos = 16;
+                if n == 0 { hexbuf[pos] = b'0'; pos -= 1; }
+                while n > 0 {
+                    let d = (n & 0xf) as u8;
+                    hexbuf[pos] = if d < 10 { b'0' + d } else if upper { b'A' + d - 10 } else { b'a' + d - 10 };
+                    n >>= 4; pos -= 1;
+                }
+                let start = pos + 1;
+                let len = 17 - start;
+                let pad_char = if zero_pad { b'0' } else { b' ' };
+                if !left_align { for _ in len..width { put!(pad_char); } }
+                for j in start..17 { put!(hexbuf[j]); }
+                if left_align { for _ in len..width { put!(b' '); } }
+            }
+            b'p' => {
+                let val = va_arg_int(va);
+                for &b in b"0x" { put!(b); }
+                let mut hexbuf = [0u8; 17];
+                let mut n = val as u64;
+                let mut pos = 16;
+                if n == 0 { hexbuf[pos] = b'0'; pos -= 1; }
+                while n > 0 {
+                    let d = (n & 0xf) as u8;
+                    hexbuf[pos] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+                    n >>= 4; pos -= 1;
+                }
+                for j in (pos+1)..17 { put!(hexbuf[j]); }
+            }
+            _ => {
+                // Unknown specifier — consume the arg and print nothing
+                let _ = va_arg_int(va);
+            }
+        }
+        f = f.add(1);
+    }
+
+    *out = 0; // NUL terminate
+    (out as usize - buf as usize) as c_int
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vasprintf(strp: *mut *mut c_char, _fmt: *const c_char, _ap: *mut c_void) -> c_int {
-    *strp = malloc(1) as *mut c_char;
-    if !(*strp).is_null() { **strp = 0; }
-    0
+pub unsafe extern "C" fn vfprintf(f: *mut FILE, fmt: *const c_char, ap: *mut c_void) -> c_int {
+    // Format into a stack buffer and write to the file
+    let mut buf = [0u8; 1024];
+    let n = vsnprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), fmt, ap);
+    let fd = if f.is_null() { 2 } else { (*f).fd };
+    if n > 0 {
+        hermit_write(fd, buf.as_ptr(), n as usize);
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vasprintf(strp: *mut *mut c_char, fmt: *const c_char, ap: *mut c_void) -> c_int {
+    // First pass: determine length
+    let mut tmp = [0u8; 2048];
+    let n = vsnprintf(tmp.as_mut_ptr() as *mut c_char, tmp.len(), fmt, ap);
+    let len = if n < 0 { 0 } else { n as usize };
+    let buf = malloc(len + 1) as *mut c_char;
+    if buf.is_null() {
+        *strp = core::ptr::null_mut();
+        return -1;
+    }
+    core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf as *mut u8, len);
+    *buf.add(len) = 0;
+    *strp = buf;
+    n
 }
 
 // ===== Locale stubs =====
 
+// Fake glibc __locale_struct layout:
+//   __locales[13]   : offsets 0x00..0x68  (13 pointers, can be NULL)
+//   __ctype_b       : offset  0x68        (pointer to u16 classification table)
+//   __ctype_tolower : offset  0x70        (pointer to i32 tolower table)
+//   __ctype_toupper : offset  0x78        (pointer to i32 toupper table)
+//   __names[13]     : offsets 0x80..0xE8  (13 string pointers)
+// Total size: 0xE8 = 232 bytes = 29 pointers
+static mut FAKE_LOCALE: [usize; 29] = [0usize; 29];
+static C_LOCALE_NAME: [u8; 2] = *b"C\0";
+
+/// Initialize the fake locale struct (called lazily from newlocale).
+unsafe fn init_fake_locale() {
+    // offset 0x68 / 8 = 13 → __ctype_b
+    FAKE_LOCALE[13] = CTYPE_TABLE.as_ptr().add(128) as usize;
+    // offset 0x70 / 8 = 14 → __ctype_tolower
+    FAKE_LOCALE[14] = TOLOWER_TABLE.as_ptr().add(128) as usize;
+    // offset 0x78 / 8 = 15 → __ctype_toupper
+    FAKE_LOCALE[15] = TOUPPER_TABLE.as_ptr().add(128) as usize;
+    // __names[0..13] all point to "C"
+    for i in 16..29 {
+        FAKE_LOCALE[i] = C_LOCALE_NAME.as_ptr() as usize;
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn newlocale(_mask: c_int, _locale: *const c_char, _base: *mut c_void) -> *mut c_void {
-    core::ptr::null_mut()
+pub unsafe extern "C" fn newlocale(_mask: c_int, _locale: *const c_char, _base: *mut c_void) -> *mut c_void {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static INITED: AtomicBool = AtomicBool::new(false);
+    if !INITED.swap(true, Ordering::SeqCst) {
+        init_fake_locale();
+    }
+    FAKE_LOCALE.as_mut_ptr() as *mut c_void
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn freelocale(_locale: *mut c_void) {}
 #[unsafe(no_mangle)]
-pub extern "C" fn uselocale(_locale: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
+pub unsafe extern "C" fn uselocale(_locale: *mut c_void) -> *mut c_void {
+    FAKE_LOCALE.as_mut_ptr() as *mut c_void
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn setlocale(_category: c_int, _locale: *const c_char) -> *mut c_char {
     b"C\0".as_ptr() as *mut c_char
@@ -998,7 +1442,67 @@ pub unsafe extern "C" fn strftime_l(_s: *mut c_char, max: usize, _fmt: *const c_
 
 // ===== ctype =====
 
-static CTYPE_TABLE: [u16; 384] = [0u16; 384];
+// glibc ctype bit flags
+const _ISupper:  u16 = 1 << 8;
+const _ISlower:  u16 = 1 << 9;
+const _ISalpha:  u16 = 1 << 10;
+const _ISdigit:  u16 = 1 << 11;
+const _ISxdigit: u16 = 1 << 12;
+const _ISspace:  u16 = 1 << 13;
+const _ISprint:  u16 = 1 << 14;
+const _ISgraph:  u16 = 1 << 15;
+const _ISblank:  u16 = 1 << 0;
+const _IScntrl:  u16 = 1 << 1;
+const _ISpunct:  u16 = 1 << 2;
+const _ISalnum:  u16 = 1 << 3;
+
+/// Build the ctype classification table at compile time.
+/// Index 0..384, where index 128 corresponds to character 0 (EOF=-1 maps to index 127).
+const fn build_ctype_table() -> [u16; 384] {
+    let mut t = [0u16; 384];
+    let mut i: usize = 0;
+    while i < 256 {
+        let c = i as u8;
+        let idx = i + 128;
+        let mut v: u16 = 0;
+        if c >= b'A' && c <= b'Z' { v |= _ISupper | _ISalpha | _ISalnum | _ISprint | _ISgraph; }
+        if c >= b'a' && c <= b'z' { v |= _ISlower | _ISalpha | _ISalnum | _ISprint | _ISgraph; }
+        if c >= b'0' && c <= b'9' { v |= _ISdigit | _ISalnum | _ISprint | _ISgraph | _ISxdigit; }
+        if (c >= b'A' && c <= b'F') || (c >= b'a' && c <= b'f') { v |= _ISxdigit; }
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0b || c == 0x0c { v |= _ISspace; }
+        if c == b' ' || c == b'\t' { v |= _ISblank; }
+        if c >= 0x20 && c <= 0x7e { v |= _ISprint; }
+        if c < 0x20 || c == 0x7f { v |= _IScntrl; }
+        if (v & (_ISalnum | _ISspace | _IScntrl)) == 0 && c >= 0x21 && c <= 0x7e { v |= _ISpunct | _ISgraph; }
+        t[idx] = v;
+        i += 1;
+    }
+    t
+}
+
+const fn build_tolower_table() -> [i32; 384] {
+    let mut t = [0i32; 384];
+    let mut i: usize = 0;
+    while i < 384 {
+        let c = i as i32 - 128;
+        t[i] = if c >= b'A' as i32 && c <= b'Z' as i32 { c + 32 } else { c };
+        i += 1;
+    }
+    t
+}
+
+const fn build_toupper_table() -> [i32; 384] {
+    let mut t = [0i32; 384];
+    let mut i: usize = 0;
+    while i < 384 {
+        let c = i as i32 - 128;
+        t[i] = if c >= b'a' as i32 && c <= b'z' as i32 { c - 32 } else { c };
+        i += 1;
+    }
+    t
+}
+
+static CTYPE_TABLE: [u16; 384] = build_ctype_table();
 static mut CTYPE_PTR: *const u16 = unsafe { CTYPE_TABLE.as_ptr().add(128) };
 
 #[unsafe(no_mangle)]
@@ -1006,7 +1510,7 @@ pub unsafe extern "C" fn __ctype_b_loc() -> *const *const u16 {
     core::ptr::addr_of!(CTYPE_PTR)
 }
 
-static TOLOWER_TABLE: [i32; 384] = [0i32; 384];
+static TOLOWER_TABLE: [i32; 384] = build_tolower_table();
 static mut TOLOWER_PTR: *const i32 = unsafe { TOLOWER_TABLE.as_ptr().add(128) };
 
 #[unsafe(no_mangle)]
@@ -1014,7 +1518,7 @@ pub unsafe extern "C" fn __ctype_tolower_loc() -> *const *const i32 {
     core::ptr::addr_of!(TOLOWER_PTR)
 }
 
-static TOUPPER_TABLE: [i32; 384] = [0i32; 384];
+static TOUPPER_TABLE: [i32; 384] = build_toupper_table();
 static mut TOUPPER_PTR: *const i32 = unsafe { TOUPPER_TABLE.as_ptr().add(128) };
 
 #[unsafe(no_mangle)]
@@ -1215,8 +1719,15 @@ pub extern "C" fn pthread_attr_destroy(_attr: *mut c_void) -> c_int { 0 }
 pub extern "C" fn pthread_attr_setstacksize(_attr: *mut c_void, _size: usize) -> c_int { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_attr_getstack(_attr: *const c_void, stackaddr: *mut *mut c_void, stacksize: *mut usize) -> c_int {
-    *stackaddr = core::ptr::null_mut();
-    *stacksize = 0;
+    // Return a stack range that contains the current stack pointer.
+    // Hermit's default stack is 128 KiB; we report a generous 1 MiB range
+    // aligned below the current SP so that V8's IsOnCentralStack() check passes.
+    let sp: usize;
+    core::arch::asm!("mov {}, rsp", out(reg) sp);
+    let stack_sz: usize = 1024 * 1024; // 1 MiB
+    let stack_bottom = sp & !(stack_sz - 1); // align down to 1 MiB boundary
+    *stackaddr = stack_bottom as *mut c_void;
+    *stacksize = stack_sz;
     0
 }
 #[unsafe(no_mangle)]
