@@ -801,6 +801,13 @@ pub unsafe extern "C" fn __isoc23_strtoull(nptr: *const c_char, endptr: *mut *mu
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __isoc99_sscanf(_s: *const c_char, _fmt: *const c_char, ...) -> c_int {
+    // Stub — V8 only reaches this through libc++ locale/money code paths
+    // that are never actually exercised on Hermit.
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __isoc23_sscanf(_str: *const c_char, _fmt: *const c_char) -> c_int {
     0
 }

@@ -429,9 +429,9 @@ dependencies = [
 
 [[package]]
 name = "openworkers-v8"
-version = "145.0.3-hermit"
+version = "145.0.5-hermit"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78daae0eff0ad55eda42112d59956f12b41b9f731e406b56d951c1efa8e8479"
+checksum = "4e1df01ddd9ff0eacd1c6a275749843209f188d10a67b07018443e16b2549c37"
 dependencies = [
  "bindgen",
  "bitflags",
